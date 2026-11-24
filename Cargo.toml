@@ -1,0 +1,15 @@
+[package]
+name = "myandroidkit"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+bytes = "1"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+futures-util = "0.3"
+mtp-rs = "0.38.1"
+rfd = { version = "0.15", default-features = false }
+serialport = { version = "4", default-features = false }
+tokio = { version = "1", features = ["rt", "time"] }
+ureq = "2.12"
+zip = { version = "2", default-features = false, features = ["deflate"] }
