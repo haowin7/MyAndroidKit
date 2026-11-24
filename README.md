@@ -1,6 +1,6 @@
 # MyAndroidKit
 
-English | [Tiếng Việt](./README.vi.md)
+English | [Vietnamese](./README.vi.md)
 
 MyAndroidKit is a small Windows desktop utility for managing an Android device you own or are authorized to administer. The app is written in Rust and uses a native desktop UI; Python is not required to run the compiled application.
 
@@ -16,7 +16,7 @@ Download the latest Windows executable from the [GitHub Releases page](https://g
 - A USB cable and USB debugging enabled for ADB features
 - Internet access the first time you install Platform Tools
 
-Users do not need to install ADB separately. On the **Thiết bị** tab, choose **Tải và cài ADB + Fastboot**. MyAndroidKit downloads the official Windows Platform Tools ZIP directly from Google over HTTPS, verifies the required files are present, and installs them under `%LOCALAPPDATA%\MyAndroidKit\platform-tools`. This is a one-time setup. ADB/Fastboot are not bundled or redistributed with MyAndroidKit. MTP file browsing does not require ADB.
+Users do not need to install ADB separately. On the **Devices** tab, choose **Download and install ADB + Fastboot**. MyAndroidKit downloads the official Windows Platform Tools ZIP directly from Google over HTTPS, verifies the required files are present, and installs them under `%LOCALAPPDATA%\MyAndroidKit\platform-tools`. This is a one-time setup. ADB/Fastboot are not bundled or redistributed with MyAndroidKit. MTP file browsing does not require ADB.
 
 ## Build and run
 
@@ -30,7 +30,7 @@ cargo build --release
 
 The app loads Segoe UI from Windows at startup so Vietnamese diacritics render correctly without bundling or installing a separate font. `build.bat` is only a developer convenience for compiling the Rust source.
 
-Connect the phone, enable **Developer options > USB debugging**, then accept the RSA authorization prompt on the phone. Select a row with status `device` before using ADB actions. If the device is not detected, install the appropriate USB driver and press **Làm mới thiết bị**.
+Connect the phone, enable **Developer options > USB debugging**, then accept the RSA authorization prompt on the phone. Select a row with status `device` before using ADB actions. If the device is not detected, install the appropriate USB driver and press **Refresh devices**.
 
 ## Included features
 
