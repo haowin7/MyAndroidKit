@@ -1,8 +1,12 @@
 # MyAndroidKit
 
+English | [Tiếng Việt](./README.vi.md)
+
 MyAndroidKit is a small Windows desktop utility for managing an Android device you own or are authorized to administer. The app is written in Rust and uses a native desktop UI; Python is not required to run the compiled application.
 
 The interface can be switched between Vietnamese and English. MyAndroidKit is released under the MIT License; see [LICENSE](./LICENSE).
+
+Download the latest Windows executable from the [GitHub Releases page](https://github.com/haowin7/MyAndroidKit/releases/latest).
 
 ## Requirements
 
