@@ -35,7 +35,7 @@ Kết nối điện thoại, bật **Tùy chọn nhà phát triển > Gỡ lỗi
 ## Các chức năng
 
 - Tìm thiết bị ADB và các thao tác quản lý Android; trình đọc MTP và Download Mode không sử dụng ADB
-- Giám sát CPU, RAM, bộ nhớ /data, pin và thông tin thiết bị (SoC, Android, bản vá bảo mật, kernel) qua ADB; tự làm mới mỗi 5 giây khi mở tab
+- Giám sát CPU, RAM, bộ nhớ /data, pin và thông tin thiết bị (SoC, Android, bản vá bảo mật, kernel) qua ADB; tự làm mới mỗi 1 giây khi mở tab
 - Gói full scrcpy v5.1 được nhúng trực tiếp vào MyAndroidKit.exe; khởi động tự giải nén và chạy H.264/chuột/bàn phím; không cần tải scrcpy riêng
 - Điều khiển native trong app cho phím Quay lại, Trang chủ, Đa nhiệm, Nguồn và Âm lượng; ADB scrcpy đầy đủ vẫn giữ cho video và thao tác chuột/bàn phím phức tạp
 - Tải và cài Android Platform Tools chính thức của Google chỉ bằng một thao tác
@@ -55,7 +55,7 @@ Kết nối điện thoại, bật **Tùy chọn nhà phát triển > Gỡ lỗi
 ## An toàn và giới hạn
 
 - Debloat dùng `pm disable-user` và `pm enable`, không gỡ cài đặt gói. Vô hiệu hóa gói hệ thống có thể làm hỏng chức năng thiết bị; chỉ bật **Hiển thị ứng dụng hệ thống** nếu bạn hiểu rõ gói đó.
-- Ứng dụng không mở khóa bootloader, flash phân vùng, chạy lệnh root tùy ý hoặc sửa firmware. Các thao tác này có thể xóa dữ liệu hoặc khiến thiết bị không khởi động được.
+- Ứng dụng không mở khóa bootloader hoặc chạy lệnh root tùy ý. Flash và erase phân vùng Fastboot chỉ chạy theo file/partition do người dùng chọn và yêu cầu xác nhận; file hoặc partition không tương thích có thể xóa dữ liệu hoặc khiến thiết bị không khởi động được.
 - Chế độ khởi động lại tùy thuộc thiết bị và nhà sản xuất. Download, bootloader, FastbootD, Recovery và EDL cần xác nhận; EDL có thể không được hỗ trợ và có thể cần công cụ dịch vụ của nhà sản xuất để thoát.
 - Khởi động mềm sẽ khởi chạy lại zygote/framework Android và có thể đóng ứng dụng đang chạy; thiết bị có thể từ chối nếu không đủ quyền.
 - Fastboot hiện chỉ phát hiện thiết bị đang ở bootloader; không có chức năng flash hay mở khóa.
@@ -67,6 +67,15 @@ Kết nối điện thoại, bật **Tùy chọn nhà phát triển > Gỡ lỗi
 - Download Mode/PIT không cung cấp phiên bản Android hoặc bản vá bảo mật. CPU bootloader ID và loại lưu trữ PIT là mã định danh thô, không được xem là thông tin chipset hoặc model UFS chắc chắn.
 - Android và nhà sản xuất có thể hạn chế cài đặt, quản lý gói, chụp ảnh màn hình và log. Ứng dụng hiển thị lỗi lệnh thay vì giả định thao tác thành công.
 - Log và ảnh chụp màn hình có thể chứa thông tin riêng tư. Hãy xem lại trước khi chia sẻ.
+
+## Ghi công
+
+- [Android Platform Tools của Google](https://developer.android.com/tools/releases/platform-tools) cung cấp các binary chính thức `adb` và `fastboot` được MyAndroidKit tải xuống và sử dụng.
+- [scrcpy](https://github.com/Genymobile/scrcpy) cung cấp engine chiếu màn hình nhúng và server Android. Scrcpy do Genymobile và các cộng tác viên phát triển theo giấy phép mã nguồn của dự án.
+- [egui](https://github.com/emilk/egui) và [eframe](https://github.com/emilk/egui) cung cấp framework giao diện desktop.
+- [mtp-rs](https://github.com/mtp-rs/mtp-rs) cung cấp truy cập thiết bị và file MTP.
+- [nusb](https://github.com/kevinmehall/nusb) cung cấp tính năng phát hiện và truy cập thiết bị USB cho module Exynos/EUB.
+- [rfd](https://github.com/PolyMeilex/rfd), [Tokio](https://tokio.rs/), [ureq](https://github.com/algesten/ureq), [zip](https://github.com/zip-rs/zip2), [bytes](https://github.com/tokio-rs/bytes) và [image](https://github.com/image-rs/image) cung cấp các chức năng hỗ trợ desktop, mạng, nén và xử lý ảnh.
 
 ## Kiểm tra khi phát triển
 

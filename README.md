@@ -35,7 +35,7 @@ Connect the phone, enable **Developer options > USB debugging**, then accept the
 ## Included features
 
 - ADB device discovery and Android-management actions; ADB is not used by the MTP or Download Mode readers
-- Read-only CPU, RAM, /data storage, battery, and device details (SoC, Android version, security patch, kernel) over ADB; refreshes every 5 seconds while open
+- Read-only CPU, RAM, /data storage, battery, and device details (SoC, Android version, security patch, kernel) over ADB; refreshes every 1 second while open
 - Full scrcpy v5.1 is embedded directly in MyAndroidKit.exe; it is unpacked on startup and provides H.264, mouse, and keyboard control without downloading scrcpy separately
 - Native in-app controls cover Back, Home, Overview, Power, and volume while full scrcpy remains responsible for complex video and mouse/keyboard interaction
 - One-click download and installation of official Google Android Platform Tools
@@ -55,7 +55,7 @@ Connect the phone, enable **Developer options > USB debugging**, then accept the
 ## Safety and limitations
 
 - Debloat uses `pm disable-user` and `pm enable` rather than uninstalling packages. Disabling system packages can break device features; leave **Show system apps** off unless you know what a package does.
-- The app deliberately does not unlock bootloaders, flash partitions, execute arbitrary root commands, or modify firmware. Such operations can erase data or make a device unbootable.
+- The app does not unlock bootloaders or execute arbitrary root commands. Fastboot partition writes and erase actions are read from explicit user choices and require confirmation; incompatible files or partitions can erase data or make a device unbootable.
 - Reboot modes are device/vendor dependent. Download, bootloader, FastbootD, Recovery, and EDL require confirmation; EDL may be unsupported and may require manufacturer service tools to exit.
 - Soft reboot restarts Android's zygote/framework and can close running apps; the device may deny it unless the required privileges are available.
 - Fastboot support currently only detects connected bootloader devices. It does not expose flash or unlock actions.
@@ -67,6 +67,15 @@ Connect the phone, enable **Developer options > USB debugging**, then accept the
 - Download Mode/PIT does not provide Android version or security patch. The displayed CPU bootloader ID and PIT storage type are raw reported identifiers and are not treated as a definitive chipset or UFS model.
 - Android versions and vendors may restrict settings, package management, screenshots, and log output. The app displays command errors rather than assuming success.
 - Logs and screenshots can contain private information. Review them before sharing.
+
+## Credits
+
+- [Google Android Platform Tools](https://developer.android.com/tools/releases/platform-tools) provides the official `adb` and `fastboot` binaries downloaded and used by MyAndroidKit.
+- [scrcpy](https://github.com/Genymobile/scrcpy) provides the embedded screen-mirroring engine and Android-side server. Scrcpy is developed by Genymobile and its contributors under its source license.
+- [egui](https://github.com/emilk/egui) and [eframe](https://github.com/emilk/egui) provide the desktop UI framework.
+- [mtp-rs](https://github.com/mtp-rs/mtp-rs) provides MTP device and file access.
+- [nusb](https://github.com/kevinmehall/nusb) provides USB device discovery and access used by the Exynos/EUB module.
+- [rfd](https://github.com/PolyMeilex/rfd), [Tokio](https://tokio.rs/), [ureq](https://github.com/algesten/ureq), [zip](https://github.com/zip-rs/zip2), [bytes](https://github.com/tokio-rs/bytes), and [image](https://github.com/image-rs/image) provide supporting desktop, network, archive, and image functionality.
 
 ## Development checks
 
