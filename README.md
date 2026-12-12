@@ -40,7 +40,7 @@ Connect the phone, enable **Developer options > USB debugging**, then accept the
 - Native in-app controls cover Back, Home, Overview, Power, and volume while full scrcpy remains responsible for complex video and mouse/keyboard interaction
 - One-click download and installation of official Google Android Platform Tools
 - Reboot to Android, Download mode, bootloader, FastbootD, Recovery, or EDL; soft-restart the Android framework
-- App listing (user apps by default); disable and restore packages for Android user 0
+- App listing (user apps by default); disable/restore packages and explicitly uninstall packages for Android user 0
 - APK installation and file push/pull
 - Run ADB sideload for ZIP packages from Recovery using Apply from ADB, with confirmation before sending
 - Save the latest 500 logcat lines and take a device screenshot
@@ -54,7 +54,7 @@ Connect the phone, enable **Developer options > USB debugging**, then accept the
 
 ## Safety and limitations
 
-- Debloat uses `pm disable-user` and `pm enable` rather than uninstalling packages. Disabling system packages can break device features; leave **Show system apps** off unless you know what a package does.
+- Debloat supports `pm disable-user --user 0` and `pm enable --user 0` for reversible disable/restore actions. It also provides confirmed `pm uninstall --user 0 <package>`; uninstall may delete app data and removed app APKs may require reinstalling. Disabling or uninstalling system packages can break device features; leave **Show system apps** off unless you know what a package does.
 - The app does not unlock bootloaders or execute arbitrary root commands. Fastboot partition writes and erase actions are read from explicit user choices and require confirmation; incompatible files or partitions can erase data or make a device unbootable.
 - Reboot modes are device/vendor dependent. Download, bootloader, FastbootD, Recovery, and EDL require confirmation; EDL may be unsupported and may require manufacturer service tools to exit.
 - Soft reboot restarts Android's zygote/framework and can close running apps; the device may deny it unless the required privileges are available.

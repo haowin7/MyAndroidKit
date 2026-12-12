@@ -40,7 +40,7 @@ Kết nối điện thoại, bật **Tùy chọn nhà phát triển > Gỡ lỗi
 - Điều khiển native trong app cho phím Quay lại, Trang chủ, Đa nhiệm, Nguồn và Âm lượng; ADB scrcpy đầy đủ vẫn giữ cho video và thao tác chuột/bàn phím phức tạp
 - Tải và cài Android Platform Tools chính thức của Google chỉ bằng một thao tác
 - Khởi động lại Android, vào Download Mode, bootloader, FastbootD, Recovery hoặc EDL; khởi động mềm lại Android framework
-- Liệt kê ứng dụng (mặc định là ứng dụng người dùng); vô hiệu hóa và khôi phục gói ứng dụng cho Android user 0
+- Liệt kê ứng dụng (mặc định là ứng dụng người dùng); vô hiệu hóa, khôi phục và gỡ cài đặt gói cho Android user 0
 - Cài APK, gửi và tải file
 - Chạy ADB sideload gói ZIP từ Recovery bằng Apply from ADB, có xác nhận trước khi gửi
 - Lưu 500 dòng logcat mới nhất và chụp ảnh màn hình thiết bị
@@ -54,7 +54,7 @@ Kết nối điện thoại, bật **Tùy chọn nhà phát triển > Gỡ lỗi
 
 ## An toàn và giới hạn
 
-- Debloat dùng `pm disable-user` và `pm enable`, không gỡ cài đặt gói. Vô hiệu hóa gói hệ thống có thể làm hỏng chức năng thiết bị; chỉ bật **Hiển thị ứng dụng hệ thống** nếu bạn hiểu rõ gói đó.
+- Debloat hỗ trợ `pm disable-user --user 0` và `pm enable --user 0` để vô hiệu hóa hoặc khôi phục. Nó cũng có thao tác `pm uninstall --user 0 <package>` với xác nhận; gỡ có thể xóa dữ liệu ứng dụng và ứng dụng cài bằng APK có thể phải cài lại. Vô hiệu hóa hoặc gỡ gói hệ thống có thể làm hỏng chức năng thiết bị; chỉ bật **Hiển thị ứng dụng hệ thống** nếu bạn hiểu rõ gói đó.
 - Ứng dụng không mở khóa bootloader hoặc chạy lệnh root tùy ý. Flash và erase phân vùng Fastboot chỉ chạy theo file/partition do người dùng chọn và yêu cầu xác nhận; file hoặc partition không tương thích có thể xóa dữ liệu hoặc khiến thiết bị không khởi động được.
 - Chế độ khởi động lại tùy thuộc thiết bị và nhà sản xuất. Download, bootloader, FastbootD, Recovery và EDL cần xác nhận; EDL có thể không được hỗ trợ và có thể cần công cụ dịch vụ của nhà sản xuất để thoát.
 - Khởi động mềm sẽ khởi chạy lại zygote/framework Android và có thể đóng ứng dụng đang chạy; thiết bị có thể từ chối nếu không đủ quyền.
