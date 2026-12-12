@@ -35,10 +35,14 @@ Connect the phone, enable **Developer options > USB debugging**, then accept the
 ## Included features
 
 - ADB device discovery and Android-management actions; ADB is not used by the MTP or Download Mode readers
+- Read-only CPU, RAM, /data storage, battery, and device details (SoC, Android version, security patch, kernel) over ADB; refreshes every 5 seconds while open
+- Full scrcpy v5.1 is embedded directly in MyAndroidKit.exe; it is unpacked on startup and provides H.264, mouse, and keyboard control without downloading scrcpy separately
+- Native in-app controls cover Back, Home, Overview, Power, and volume while full scrcpy remains responsible for complex video and mouse/keyboard interaction
 - One-click download and installation of official Google Android Platform Tools
 - Reboot to Android, Download mode, bootloader, FastbootD, Recovery, or EDL; soft-restart the Android framework
 - App listing (user apps by default); disable and restore packages for Android user 0
 - APK installation and file push/pull
+- Run ADB sideload for ZIP packages from Recovery using Apply from ADB, with confirmation before sending
 - Save the latest 500 logcat lines and take a device screenshot
 - Set Android animation scales to 0.5x or restore them to 1x
 - MTP device information (manufacturer, model, MTP version, serial, USB IDs), storage capacity, folder browsing, and file download/upload
@@ -55,6 +59,8 @@ Connect the phone, enable **Developer options > USB debugging**, then accept the
 - Reboot modes are device/vendor dependent. Download, bootloader, FastbootD, Recovery, and EDL require confirmation; EDL may be unsupported and may require manufacturer service tools to exit.
 - Soft reboot restarts Android's zygote/framework and can close running apps; the device may deny it unless the required privileges are available.
 - Fastboot support currently only detects connected bootloader devices. It does not expose flash or unlock actions.
+- The Advanced tab can read Fastboot details such as serial, product/model, bootloader, secure/unlocked status, active slot, and `getvar all`; read-only with no flashing or unlocking.
+- The Advanced tab also supports Fastboot reboot, active-slot switching, partition erase, and flashing a selected `.img/.bin` file. Every write action requires confirmation because it can erase data or make the device unbootable.
 - MTP browsing and file transfer use Windows' device support. Unlock the phone and select **File transfer / Android Auto** in its USB notification; Samsung devices may ask for a separate data-access confirmation. Explorer remains available as an alternative.
 - MTP reads only fields the device publishes through MTP, plus storage/file metadata; the MTP version is not necessarily the Android OS version.
 - The Download Mode reader requires the Samsung USB driver to expose the Odin/VCOM COM port. It performs the `ODIN`/`LOKE` handshake, reads the PIT table, then closes the session without requesting a reboot. The separate **Exit Download Mode** action asks for confirmation, ends the session, and requests a normal reboot without flashing or writing partitions. If no Samsung COM port appears, the app does not change drivers; install the official Samsung USB driver and scan again.

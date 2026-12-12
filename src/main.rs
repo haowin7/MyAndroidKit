@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod download_mode;
+mod eub_mode;
 
 use download_mode::{DownloadModeReport, DownloadPort};
+use eub_mode::{EubDevice, EubStage};
 use eframe::egui;
 use futures_util::{stream, StreamExt};
 use mtp_rs::mtp::{ByteRange, MtpDevice, NewObjectInfo, ObjectHandle, Storage};
@@ -14,7 +16,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zip::ZipArchive;
 
 const PLATFORM_TOOLS_URL: &str =
@@ -26,6 +28,9 @@ const PLATFORM_TOOLS_FILES: &[&str] = &[
     "AdbWinApi.dll",
     "AdbWinUsbApi.dll",
 ];
+const SCRCPY_BUNDLE: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/scrcpy-win64.zip"));
+const MAX_EMBEDDED_SCRCPY: u64 = 128 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Device {
@@ -35,9 +40,33 @@ struct Device {
     android: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+struct SystemMonitor {
+    serial: String,
+    manufacturer: String,
+    model: String,
+    device: String,
+    soc: String,
+    board: String,
+    android: String,
+    security_patch: String,
+    abi: String,
+    kernel: String,
+    cpu_cores: String,
+    cpu_percent: Option<f32>,
+    ram_total: u64,
+    ram_available: u64,
+    storage_total: u64,
+    storage_available: u64,
+    battery_level: String,
+    battery_temperature: String,
+    battery_status: String,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Devices,
+    Monitor,
     Debloat,
     Files,
     Diagnostics,
@@ -161,16 +190,30 @@ impl RebootMode {
 #[derive(Clone)]
 enum PendingAction {
     DisablePackage { serial: String, package: String },
+    UninstallPackage { serial: String, package: String },
     SetAnimations { serial: String, value: &'static str },
     Reboot { serial: String, mode: RebootMode },
     SoftReboot { serial: String },
+    FastbootReboot { serial: String, target: String },
+    FastbootSetSlot { serial: String, slot: String },
+    FastbootErase { serial: String, partition: String },
+    FastbootFlash { serial: String, partition: String, path: PathBuf },
+    AdbSideload { serial: String, path: PathBuf },
     ExitDownloadMode { port_name: String },
+    ForceEubMode { port_name: String },
 }
 
 enum TaskOutput {
     Devices(Vec<Device>),
     Packages(Vec<String>),
+    SystemMonitor(SystemMonitor),
     Action(String),
+    Scrcpy(String),
+    ScreenFrame(Vec<u8>),
+    PackageUninstalled {
+        package: String,
+        output: String,
+    },
     Fastboot(String),
     Root(String),
     PlatformTools(String),
@@ -187,6 +230,8 @@ enum TaskOutput {
     MtpAction(String),
     DownloadPorts(Vec<DownloadPort>),
     DownloadReport(DownloadModeReport),
+    EubDevices(Vec<EubDevice>),
+    EubResult(String),
 }
 
 struct TaskCompletion {
@@ -199,6 +244,9 @@ struct DroidDeskApp {
     language: Language,
     devices: Vec<Device>,
     selected_serial: Option<String>,
+    system_monitor: Option<SystemMonitor>,
+    monitor_requested_serial: Option<String>,
+    monitor_last_requested: Option<Instant>,
     packages: Vec<String>,
     selected_package: Option<String>,
     show_system_packages: bool,
@@ -209,6 +257,9 @@ struct DroidDeskApp {
     busy: bool,
     last_output: String,
     fastboot_output: String,
+    fastboot_partition: String,
+    fastboot_slot: String,
+    fastboot_flash_file: Option<PathBuf>,
     root_output: String,
     mtp_devices: Vec<MtpDeviceOption>,
     selected_mtp_device: Option<usize>,
@@ -221,7 +272,25 @@ struct DroidDeskApp {
     download_ports: Vec<DownloadPort>,
     selected_download_port: Option<usize>,
     download_report: Option<DownloadModeReport>,
+    eub_devices: Vec<EubDevice>,
+    selected_eub_device: Option<usize>,
+    eub_stages: Vec<EubStage>,
+    eub_stage_name: String,
+    eub_load_addr: String,
+    eub_output: String,
     adb_available: bool,
+    scrcpy_available: bool,
+    scrcpy_fullscreen: bool,
+    scrcpy_always_on_top: bool,
+    scrcpy_turn_screen_off: bool,
+    scrcpy_max_size: String,
+    scrcpy_bitrate: String,
+    scrcpy_max_fps: String,
+    screen_mirror_active: bool,
+    screen_mirror_frame: Option<Vec<u8>>,
+    screen_mirror_size: [usize; 2],
+    screen_mirror_last_refresh: Option<Instant>,
+    screen_mirror_key_text: String,
     pending_action: Option<PendingAction>,
     sender: Sender<TaskCompletion>,
     receiver: Receiver<TaskCompletion>,
@@ -235,6 +304,9 @@ impl DroidDeskApp {
             language: Language::default(),
             devices: Vec::new(),
             selected_serial: None,
+            system_monitor: None,
+            monitor_requested_serial: None,
+            monitor_last_requested: None,
             packages: Vec::new(),
             selected_package: None,
             show_system_packages: false,
@@ -245,6 +317,9 @@ impl DroidDeskApp {
             busy: false,
             last_output: String::new(),
             fastboot_output: String::new(),
+            fastboot_partition: "recovery".to_owned(),
+            fastboot_slot: "a".to_owned(),
+            fastboot_flash_file: None,
             root_output: String::new(),
             mtp_devices: Vec::new(),
             selected_mtp_device: None,
@@ -257,7 +332,25 @@ impl DroidDeskApp {
             download_ports: Vec::new(),
             selected_download_port: None,
             download_report: None,
+            eub_devices: Vec::new(),
+            selected_eub_device: None,
+            eub_stages: Vec::new(),
+            eub_stage_name: "BL1".to_owned(),
+            eub_load_addr: "0x02021800".to_owned(),
+            eub_output: String::new(),
             adb_available: resolve_tool("adb").is_ok(),
+            scrcpy_available: install_scrcpy().is_ok(),
+            scrcpy_fullscreen: false,
+            scrcpy_always_on_top: false,
+            scrcpy_turn_screen_off: false,
+            scrcpy_max_size: "1024".to_owned(),
+            scrcpy_bitrate: "8".to_owned(),
+            scrcpy_max_fps: "60".to_owned(),
+            screen_mirror_active: false,
+            screen_mirror_frame: None,
+            screen_mirror_size: [0, 0],
+            screen_mirror_last_refresh: None,
+            screen_mirror_key_text: String::new(),
             pending_action: None,
             sender,
             receiver,
@@ -320,7 +413,34 @@ impl DroidDeskApp {
                             self.status = completed_status.clone();
                             self.status_is_error = false;
                         }
+                        Ok(TaskOutput::SystemMonitor(monitor)) => {
+                            self.system_monitor = Some(monitor);
+                            self.status = completed_status.clone();
+                            self.status_is_error = false;
+                        }
                         Ok(TaskOutput::Action(output)) => {
+                            self.last_output = output;
+                            self.status = completed_status.clone();
+                            self.status_is_error = false;
+                        }
+                        Ok(TaskOutput::Scrcpy(path)) => {
+                            self.scrcpy_available = true;
+                            self.last_output = format!(
+                                "{}: {path}",
+                                self.language.text("Đã cài scrcpy tại", "scrcpy installed at")
+                            );
+                            self.status = completed_status.clone();
+                            self.status_is_error = false;
+                        }
+                        Ok(TaskOutput::ScreenFrame(frame)) => {
+                            self.screen_mirror_frame = Some(frame);
+                            self.screen_mirror_last_refresh = Some(Instant::now());
+                            self.status = completed_status.clone();
+                            self.status_is_error = false;
+                        }
+                        Ok(TaskOutput::PackageUninstalled { package, output }) => {
+                            self.packages.retain(|installed| installed != &package);
+                            self.selected_package = Some(package);
                             self.last_output = output;
                             self.status = completed_status.clone();
                             self.status_is_error = false;
@@ -420,6 +540,26 @@ impl DroidDeskApp {
                             self.status = completed_status;
                             self.status_is_error = false;
                         }
+                        Ok(TaskOutput::EubDevices(devices)) => {
+                            self.eub_devices = devices;
+                            self.selected_eub_device = (!self.eub_devices.is_empty()).then_some(0);
+                            self.status = if self.eub_devices.is_empty() {
+                                self.language
+                                    .text(
+                                        "Không tìm thấy thiết bị Exynos EUB (04E8:1234).",
+                                        "No Exynos EUB device (04E8:1234) found.",
+                                    )
+                                    .to_owned()
+                            } else {
+                                completed_status
+                            };
+                            self.status_is_error = false;
+                        }
+                        Ok(TaskOutput::EubResult(output)) => {
+                            self.eub_output = output;
+                            self.status = completed_status;
+                            self.status_is_error = false;
+                        }
                         Err(error) => {
                             self.status =
                                 format!("{}: {error}", self.language.text("Lỗi", "Error"));
@@ -427,6 +567,7 @@ impl DroidDeskApp {
                         }
                     }
                 }
+
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     self.busy = false;
@@ -448,6 +589,25 @@ impl DroidDeskApp {
         self.selected_serial.clone().ok_or_else(|| {
             "Hãy chọn một thiết bị ADB có trạng thái “device” ở tab Thiết bị.".to_owned()
         })
+    }
+
+    fn require_recovery_sideload_device(&self) -> Result<String, String> {
+        let serial = self.selected_serial.clone().ok_or_else(|| {
+            "Hãy vào Recovery > Apply update > Apply from ADB, rồi chọn thiết bị ở tab Thiết bị."
+                .to_owned()
+        })?;
+        let supported = self.devices.iter().any(|device| {
+            device.serial == serial
+                && matches!(device.state.as_str(), "recovery" | "sideload" | "device")
+        });
+        if supported {
+            Ok(serial)
+        } else {
+            Err(
+                "Thiết bị chưa ở trạng thái recovery/sideload. Hãy vào menu Recovery và chọn Apply from ADB."
+                    .to_owned(),
+            )
+        }
     }
 
     fn refresh_devices(&mut self) {
@@ -485,11 +645,119 @@ impl DroidDeskApp {
         });
     }
 
+    fn refresh_system_monitor(&mut self) {
+        let serial = match self.require_device() {
+            Ok(serial) => serial,
+            Err(error) => {
+                self.set_error(error);
+                return;
+            }
+        };
+        self.monitor_requested_serial = Some(serial.clone());
+        self.monitor_last_requested = Some(Instant::now());
+        self.start_task(
+            "đọc tài nguyên và thông tin thiết bị",
+            move || {
+                let script = concat!(
+                    "echo manufacturer=$(getprop ro.product.manufacturer); ",
+                    "echo model=$(getprop ro.product.model); ",
+                    "echo device=$(getprop ro.product.device); ",
+                    "echo soc=$(getprop ro.soc.model); ",
+                    "echo board=$(getprop ro.product.board); ",
+                    "echo android=$(getprop ro.build.version.release); ",
+                    "echo security_patch=$(getprop ro.build.version.security_patch); ",
+                    "echo abi=$(getprop ro.product.cpu.abi); ",
+                    "echo kernel=$(uname -r); ",
+                    "echo cpu_cores=$(getconf _NPROCESSORS_ONLN 2>/dev/null); ",
+                    "echo cpu_start=$(grep '^cpu ' /proc/stat); ",
+                    "sleep 1; ",
+                    "echo cpu_end=$(grep '^cpu ' /proc/stat); ",
+                    "cat /proc/meminfo; ",
+                    "df -k /data; ",
+                    "dumpsys battery"
+                );
+                let output = run_tool(
+                    "adb",
+                    &["shell".into(), "sh".into(), "-c".into(), script.into()],
+                    Some(&serial),
+                    true,
+                )?;
+                let output = String::from_utf8_lossy(&output.stdout);
+                let mut monitor = parse_system_monitor(&output)?;
+                monitor.serial = serial;
+                Ok(TaskOutput::SystemMonitor(monitor))
+            },
+        );
+    }
+
     fn install_platform_tools(&mut self) {
         self.start_task("tải và cài Android Platform Tools từ Google", || {
             let path = install_platform_tools()?;
             Ok(TaskOutput::PlatformTools(path.display().to_string()))
         });
+    }
+
+    fn install_scrcpy(&mut self) {
+        self.start_task("tải và cài scrcpy đầy đủ", || {
+            let path = install_scrcpy()?;
+            Ok(TaskOutput::Scrcpy(path.display().to_string()))
+        });
+    }
+
+    fn launch_scrcpy(&mut self) {
+        let serial = match self.require_device() {
+            Ok(serial) => serial,
+            Err(error) => {
+                self.set_error(error);
+                return;
+            }
+        };
+        let executable = match resolve_scrcpy() {
+            Ok(path) => path,
+            Err(error) => {
+                self.set_error(error);
+                return;
+            }
+        };
+        let mut args = vec![
+            format!("--serial={serial}"),
+            "--video-codec=h264".to_owned(),
+        ];
+        if let Ok(max_size) = self.scrcpy_max_size.trim().parse::<u32>() {
+            args.push(format!("--max-size={max_size}"));
+        }
+        if let Ok(bitrate) = self.scrcpy_bitrate.trim().parse::<u32>() {
+            args.push(format!("--video-bit-rate={bitrate}M"));
+        }
+        if let Ok(max_fps) = self.scrcpy_max_fps.trim().parse::<u32>() {
+            args.push(format!("--max-fps={max_fps}"));
+        }
+        if self.scrcpy_fullscreen {
+            args.push("--fullscreen".to_owned());
+        }
+        if self.scrcpy_always_on_top {
+            args.push("--always-on-top".to_owned());
+        }
+        if self.scrcpy_turn_screen_off {
+            args.push("--turn-screen-off".to_owned());
+        }
+
+        let mut command = Command::new(&executable);
+        command.current_dir(executable.parent().unwrap_or(&executable));
+        command.args(args);
+        match command.spawn() {
+            Ok(_) => {
+                self.status = self.language.text(
+                    "Đã mở scrcpy đầy đủ trong cửa sổ riêng.",
+                    "Opened full scrcpy in a dedicated window.",
+                ).to_owned();
+                self.status_is_error = false;
+            }
+            Err(error) => self.set_error(format!(
+                "{}: {error}",
+                self.language.text("Không thể mở scrcpy", "Could not launch scrcpy")
+            )),
+        }
     }
 
     fn refresh_packages(&mut self) {
@@ -532,6 +800,21 @@ impl DroidDeskApp {
         self.pending_action = Some(PendingAction::DisablePackage { serial, package });
     }
 
+    fn uninstall_package(&mut self) {
+        let serial = match self.require_device() {
+            Ok(serial) => serial,
+            Err(error) => {
+                self.set_error(error);
+                return;
+            }
+        };
+        let Some(package) = self.selected_package.clone() else {
+            self.set_error("Hãy chọn một package.".to_owned());
+            return;
+        };
+        self.pending_action = Some(PendingAction::UninstallPackage { serial, package });
+    }
+
     fn restore_package(&mut self) {
         let serial = match self.require_device() {
             Ok(serial) => serial,
@@ -545,6 +828,19 @@ impl DroidDeskApp {
             return;
         };
         self.start_task(&format!("khôi phục {package}"), move || {
+            run_tool(
+                "adb",
+                &[
+                    "shell".into(),
+                    "pm".into(),
+                    "install-existing".into(),
+                    "--user".into(),
+                    "0".into(),
+                    package.clone(),
+                ],
+                Some(&serial),
+                true,
+            )?;
             let output = run_tool(
                 "adb",
                 &[
@@ -563,6 +859,23 @@ impl DroidDeskApp {
                 "Đã gửi lệnh khôi phục.",
             )))
         });
+    }
+
+    fn request_adb_sideload(&mut self) {
+        let serial = match self.require_recovery_sideload_device() {
+            Ok(serial) => serial,
+            Err(error) => {
+                self.set_error(error);
+                return;
+            }
+        };
+        let Some(path) = FileDialog::new()
+            .add_filter("Android update package", &["zip"])
+            .pick_file()
+        else {
+            return;
+        };
+        self.pending_action = Some(PendingAction::AdbSideload { serial, path });
     }
 
     fn install_apk(&mut self) {
@@ -711,6 +1024,103 @@ impl DroidDeskApp {
         });
     }
 
+    fn refresh_screen_mirror_frame(&mut self) {
+        let serial = match self.require_device() {
+            Ok(serial) => serial,
+            Err(error) => {
+                self.set_error(error);
+                return;
+            }
+        };
+        self.start_task("chụp khung hình màn hình", move || {
+            let output = run_tool(
+                "adb",
+                &["exec-out".into(), "screencap".into(), "-p".into()],
+                Some(&serial),
+                true,
+            )?;
+            Ok(TaskOutput::ScreenFrame(output.stdout))
+        });
+    }
+
+    fn send_screen_tap(&mut self, x: u32, y: u32) {
+        let serial = match self.require_device() {
+            Ok(serial) => serial,
+            Err(error) => {
+                self.set_error(error);
+                return;
+            }
+        };
+        self.start_task("gửi thao tác chạm màn hình", move || {
+            let output = run_tool(
+                "adb",
+                &[
+                    "shell".into(),
+                    "input".into(),
+                    "tap".into(),
+                    x.to_string(),
+                    y.to_string(),
+                ],
+                Some(&serial),
+                true,
+            )?;
+            Ok(TaskOutput::Action(success_message(
+                output,
+                "Đã gửi thao tác chạm.",
+            )))
+        });
+    }
+
+    fn send_screen_text(&mut self) {
+        let serial = match self.require_device() {
+            Ok(serial) => serial,
+            Err(error) => {
+                self.set_error(error);
+                return;
+            }
+        };
+        let text = self.screen_mirror_key_text.trim().replace(' ', "%s");
+        if text.is_empty() {
+            return;
+        }
+        self.screen_mirror_key_text.clear();
+        self.start_task("gửi văn bản bàn phím", move || {
+            let output = run_tool(
+                "adb",
+                &["shell".into(), "input".into(), "text".into(), text],
+                Some(&serial),
+                true,
+            )?;
+            Ok(TaskOutput::Action(success_message(
+                output,
+                "Đã gửi văn bản.",
+            )))
+        });
+    }
+
+    fn send_android_key(&mut self, label: &str, keycode: i32) {
+        let serial = match self.require_device() {
+            Ok(serial) => serial,
+            Err(error) => {
+                self.set_error(error);
+                return;
+            }
+        };
+        let label = label.to_owned();
+        self.start_task(&format!("gửi phím Android {label}"), move || {
+            let output = run_tool(
+                "adb",
+                &android_keyevent_args(keycode),
+                Some(&serial),
+                true,
+            )?;
+            Ok(TaskOutput::Action(success_message(
+                output,
+                &format!("Đã gửi phím {label}."),
+            )))
+        });
+    }
+
     fn request_animations(&mut self, value: &'static str) {
         let serial = match self.require_device() {
             Ok(serial) => serial,
@@ -759,6 +1169,136 @@ impl DroidDeskApp {
                 output
             };
             Ok(TaskOutput::Fastboot(output))
+        });
+    }
+
+    fn read_fastboot_info(&mut self) {
+        self.start_task("đọc thông tin Fastboot", || {
+            let devices_output = run_tool("fastboot", &["devices".into(), "-l".into()], None, true)?;
+            let devices_text = output_text(&devices_output);
+            let serial = devices_text
+                .lines()
+                .filter_map(|line| line.split_whitespace().next())
+                .find(|serial| !serial.is_empty())
+                .map(str::to_owned);
+
+            let mut report = if devices_text.trim().is_empty() {
+                "Không thấy thiết bị Fastboot.\n".to_owned()
+            } else {
+                format!("Thiết bị Fastboot:\n{devices_text}\n\nThông tin đọc từ bootloader:\n")
+            };
+
+            let Some(serial) = serial else {
+                return Ok(TaskOutput::Fastboot(report));
+            };
+
+            for variable in [
+                "product",
+                "model",
+                "bootloader",
+                "baseband",
+                "serialno",
+                "secure",
+                "unlocked",
+                "is-userspace",
+                "current-slot",
+                "slot-count",
+                "battery-voltage",
+                "battery-soc-ok",
+                "variant",
+                "hw-revision",
+            ] {
+                let args = ["-s".to_owned(), serial.clone(), "getvar".to_owned(), variable.to_owned()];
+                let output = run_tool("fastboot", &args, None, false);
+                match output {
+                    Ok(output) => {
+                        let text = output_text(&output);
+                        if !text.is_empty() {
+                            report.push_str(&format!("{variable}: {text}\n"));
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+
+            let partitions = run_tool(
+                "fastboot",
+                &["-s".to_owned(), serial, "getvar".to_owned(), "all".to_owned()],
+                None,
+                false,
+            );
+            if let Ok(output) = partitions {
+                let text = output_text(&output);
+                if !text.is_empty() {
+                    report.push_str("\ngetvar all:\n");
+                    report.push_str(&text);
+                }
+            }
+            Ok(TaskOutput::Fastboot(report))
+        });
+    }
+
+    fn request_fastboot_reboot(&mut self, target: &str) {
+        let Ok(serial) = fastboot_serial() else {
+            self.set_error("Không tìm thấy thiết bị Fastboot.".to_owned());
+            return;
+        };
+        self.pending_action = Some(PendingAction::FastbootReboot {
+            serial,
+            target: target.to_owned(),
+        });
+    }
+
+    fn request_fastboot_set_slot(&mut self) {
+        let Ok(serial) = fastboot_serial() else {
+            self.set_error("Không tìm thấy thiết bị Fastboot.".to_owned());
+            return;
+        };
+        let slot = self.fastboot_slot.trim().to_lowercase();
+        if slot != "a" && slot != "b" {
+            self.set_error("Slot Fastboot chỉ hợp lệ là a hoặc b.".to_owned());
+            return;
+        }
+        self.pending_action = Some(PendingAction::FastbootSetSlot { serial, slot });
+    }
+
+    fn request_fastboot_erase(&mut self) {
+        let Ok(serial) = fastboot_serial() else {
+            self.set_error("Không tìm thấy thiết bị Fastboot.".to_owned());
+            return;
+        };
+        let partition = self.fastboot_partition.trim().to_owned();
+        if partition.is_empty() {
+            self.set_error("Hãy nhập tên partition cần erase.".to_owned());
+            return;
+        }
+        self.pending_action = Some(PendingAction::FastbootErase {
+            serial,
+            partition,
+        });
+    }
+
+    fn request_fastboot_flash(&mut self) {
+        let Ok(serial) = fastboot_serial() else {
+            self.set_error("Không tìm thấy thiết bị Fastboot.".to_owned());
+            return;
+        };
+        let partition = self.fastboot_partition.trim().to_owned();
+        if partition.is_empty() {
+            self.set_error("Hãy nhập tên partition cần flash.".to_owned());
+            return;
+        }
+        let Some(path) = self.fastboot_flash_file.clone().or_else(|| {
+            FileDialog::new()
+                .add_filter("Boot image", &["img", "bin"])
+                .pick_file()
+        }) else {
+            return;
+        };
+        self.pending_action = Some(PendingAction::FastbootFlash {
+            serial,
+            partition,
+            path,
         });
     }
 
@@ -928,6 +1468,92 @@ impl DroidDeskApp {
             return;
         };
         self.pending_action = Some(PendingAction::ExitDownloadMode { port_name });
+    }
+
+    fn request_force_eub_mode(&mut self) {
+        let Some(port_name) = self
+            .selected_download_port
+            .and_then(|index| self.download_ports.get(index))
+            .map(|port| port.name.clone())
+        else {
+            self.set_error(
+                self.language
+                    .text(
+                        "Hãy quét và chọn cổng COM Samsung.",
+                        "Scan for and select a Samsung COM port.",
+                    )
+                    .to_owned(),
+            );
+            return;
+        };
+        self.pending_action = Some(PendingAction::ForceEubMode { port_name });
+    }
+
+    fn refresh_eub_devices(&mut self) {
+        self.start_task("quét thiết bị Exynos EUB", || {
+            Ok(TaskOutput::EubDevices(eub_mode::list_eub_devices()?))
+        });
+    }
+
+    fn add_eub_stage(&mut self) {
+        let Some(path) = FileDialog::new()
+            .add_filter("Binary", &["bin", "img"])
+            .pick_file()
+        else {
+            return;
+        };
+
+        let addr_str = self
+            .eub_load_addr
+            .trim()
+            .trim_start_matches("0x")
+            .trim_start_matches("0X");
+        let Ok(load_addr) = u32::from_str_radix(addr_str, 16) else {
+            self.set_error(
+                self.language
+                    .text(
+                        "Địa chỉ tải hex không hợp lệ (ví dụ: 0x02021800).",
+                        "Invalid hex load address (e.g. 0x02021800).",
+                    )
+                    .to_owned(),
+            );
+            return;
+        };
+
+        let name = if self.eub_stage_name.trim().is_empty() {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("stage.bin")
+                .to_owned()
+        } else {
+            self.eub_stage_name.trim().to_owned()
+        };
+
+        self.eub_stages.push(EubStage {
+            name,
+            load_addr,
+            file_path: path,
+        });
+    }
+
+    fn run_eub_recovery(&mut self) {
+        if self.eub_stages.is_empty() {
+            self.set_error(
+                self.language
+                    .text(
+                        "Hãy thêm ít nhất một tệp giai đoạn trước khi nạp.",
+                        "Add at least one stage file before flashing.",
+                    )
+                    .to_owned(),
+            );
+            return;
+        }
+        let stages = self.eub_stages.clone();
+        self.start_task("nạp chuỗi khởi động Exynos EUB", move || {
+            let report =
+                with_mtp_runtime(async move { eub_mode::send_eub_stages(stages).await })?;
+            Ok(TaskOutput::EubResult(report))
+        });
     }
 
     fn refresh_mtp_folder(&mut self, location_id: u64, storage_index: usize, path: Vec<String>) {
@@ -1161,6 +1787,23 @@ impl DroidDeskApp {
                     )))
                 });
             }
+            PendingAction::UninstallPackage { serial, package } => {
+                self.start_task(
+                    &format!("gỡ cài đặt {package} cho user 0"),
+                    move || {
+                        let output = run_tool(
+                            "adb",
+                            &uninstall_user_zero_args(&package),
+                            Some(&serial),
+                            true,
+                        )?;
+                        Ok(TaskOutput::PackageUninstalled {
+                            package,
+                            output: success_message(output, "Đã gỡ package cho user 0."),
+                        })
+                    },
+                );
+            }
             PendingAction::SetAnimations { serial, value } => {
                 self.start_task("cập nhật animation", move || {
                     for setting in [
@@ -1233,6 +1876,91 @@ impl DroidDeskApp {
                     )))
                 });
             }
+            PendingAction::FastbootReboot { serial, target } => {
+                self.start_task(
+                    &format!("reboot Fastboot vào {target}"),
+                    move || {
+                        let args = if target == "system" {
+                            fastboot_reboot_args(&serial)
+                        } else {
+                            fastboot_reboot_target_args(&serial, &target)
+                        };
+                        let output = run_tool("fastboot", &args, None, true)?;
+                        Ok(TaskOutput::Fastboot(success_message(
+                            output,
+                            "Đã gửi lệnh reboot Fastboot.",
+                        )))
+                    },
+                );
+            }
+            PendingAction::FastbootSetSlot { serial, slot } => {
+                self.start_task(
+                    &format!("đặt slot khởi động Fastboot thành {slot}"),
+                    move || {
+                        let output = run_tool(
+                            "fastboot",
+                            &fastboot_set_active_slot_args(&serial, &slot),
+                            None,
+                            true,
+                        )?;
+                        Ok(TaskOutput::Fastboot(success_message(
+                            output,
+                            &format!("Đã đặt slot active thành {slot}."),
+                        )))
+                    },
+                );
+            }
+            PendingAction::FastbootErase { serial, partition } => {
+                self.start_task(
+                    &format!("xóa partition Fastboot {partition}"),
+                    move || {
+                        let output = run_tool(
+                            "fastboot",
+                            &fastboot_erase_args(&serial, &partition),
+                            None,
+                            true,
+                        )?;
+                        Ok(TaskOutput::Fastboot(success_message(
+                            output,
+                            &format!("Đã gửi lệnh erase cho {partition}."),
+                        )))
+                    },
+                );
+            }
+            PendingAction::FastbootFlash { serial, partition, path } => {
+                self.start_task(
+                    &format!("flash partition Fastboot {partition}"),
+                    move || {
+                        let output = run_tool(
+                            "fastboot",
+                            &fastboot_flash_args(&serial, &partition, &path),
+                            None,
+                            true,
+                        )?;
+                        Ok(TaskOutput::Fastboot(success_message(
+                            output,
+                            &format!("Đã gửi lệnh flash cho {partition}."),
+                        )))
+                    },
+                );
+            }
+            PendingAction::AdbSideload { serial, path } => {
+                self.start_task(
+                    &format!("ADB sideload {}", path.display()),
+                    move || {
+                        let output = run_tool(
+                            "adb",
+                            &adb_sideload_args(&path),
+                            Some(&serial),
+                            true,
+                        )?;
+                        Ok(TaskOutput::Action(success_message(
+                            output,
+                            "ADB sideload đã hoàn tất.",
+                        )))
+                    },
+                );
+            }
             PendingAction::ExitDownloadMode { port_name } => {
                 let success_message = language
                     .text(
@@ -1244,6 +1972,21 @@ impl DroidDeskApp {
                     language.text("thoát Download Mode", "exit Download Mode"),
                     move || {
                         download_mode::exit_download_mode(&port_name)?;
+                        Ok(TaskOutput::Action(success_message))
+                    },
+                );
+            }
+            PendingAction::ForceEubMode { port_name } => {
+                let success_message = language
+                    .text(
+                        "Đã gửi lệnh buộc chuyển sang Exynos EUB Mode.",
+                        "Force Exynos EUB Mode command sent.",
+                    )
+                    .to_owned();
+                self.start_task(
+                    language.text("buộc vào EUB Mode", "force EUB Mode"),
+                    move || {
+                        download_mode::force_eub_mode(&port_name)?;
                         Ok(TaskOutput::Action(success_message))
                     },
                 );
@@ -1310,7 +2053,7 @@ impl DroidDeskApp {
                 for device in &self.devices {
                     let selected = self.selected_serial.as_deref() == Some(device.serial.as_str());
                     if ui.selectable_label(selected, &device.serial).clicked()
-                        && device.state == "device"
+                        && matches!(device.state.as_str(), "device" | "recovery" | "sideload")
                     {
                         self.selected_serial = Some(device.serial.clone());
                     }
@@ -1372,6 +2115,124 @@ impl DroidDeskApp {
         });
     }
 
+    fn show_system_monitor(&mut self, ui: &mut egui::Ui) {
+        let language = self.language;
+        ui.heading(language.text("Giám sát hệ thống", "System monitor"));
+        ui.label(language.text(
+            "Thông tin chỉ đọc qua ADB; tự làm mới mỗi 1 giây khi tab này đang mở.",
+            "Read-only data via ADB; refreshes every 1 second while this tab is open.",
+        ));
+        let selected_serial = self.selected_serial.clone();
+        let monitor_matches_device = self
+            .system_monitor
+            .as_ref()
+            .is_some_and(|monitor| Some(monitor.serial.as_str()) == selected_serial.as_deref());
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    !self.busy && selected_serial.is_some(),
+                    egui::Button::new(language.text("Làm mới ngay", "Refresh now")),
+                )
+                .clicked()
+            {
+                self.refresh_system_monitor();
+            }
+            if let Some(serial) = selected_serial.as_deref() {
+                ui.label(format!("Serial: {serial}"));
+            } else {
+                ui.label(language.text(
+                    "Hãy kết nối và chọn thiết bị ADB ở tab Thiết bị.",
+                    "Connect and select an ADB device in the Devices tab.",
+                ));
+            }
+        });
+
+        if !monitor_matches_device {
+            return;
+        }
+        let Some(monitor) = self.system_monitor.as_ref() else {
+            return;
+        };
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.separator();
+            ui.strong(language.text("Tổng quan", "Overview"));
+            egui::Grid::new("system_monitor_overview")
+                .num_columns(2)
+                .striped(true)
+                .show(ui, |ui| {
+                    monitor_row(
+                        ui,
+                        language.text("Nhà sản xuất", "Manufacturer"),
+                        &monitor.manufacturer,
+                    );
+                    monitor_row(ui, language.text("Model", "Model"), &monitor.model);
+                    monitor_row(ui, language.text("Tên thiết bị", "Device"), &monitor.device);
+                    monitor_row(ui, language.text("SoC", "SoC"), &monitor.soc);
+                    monitor_row(ui, language.text("Bo mạch", "Board"), &monitor.board);
+                    monitor_row(ui, language.text("Android", "Android"), &monitor.android);
+                    monitor_row(
+                        ui,
+                        language.text("Bản vá bảo mật", "Security patch"),
+                        &monitor.security_patch,
+                    );
+                    monitor_row(ui, language.text("ABI", "ABI"), &monitor.abi);
+                    monitor_row(ui, language.text("Kernel", "Kernel"), &monitor.kernel);
+                    monitor_row(
+                        ui,
+                        language.text("Số lõi CPU", "CPU cores"),
+                        &monitor.cpu_cores,
+                    );
+                });
+
+            ui.add_space(12.0);
+            ui.strong(language.text("Tài nguyên", "Resources"));
+            egui::Grid::new("system_monitor_resources")
+                .num_columns(2)
+                .striped(true)
+                .show(ui, |ui| {
+                    monitor_row(
+                        ui,
+                        "CPU",
+                        &monitor
+                            .cpu_percent
+                            .map(|percent| format!("{percent:.1}%"))
+                            .unwrap_or_else(|| {
+                                language.text("Không khả dụng", "Unavailable").to_owned()
+                            }),
+                    );
+                    monitor_row(
+                        ui,
+                        language.text("RAM khả dụng", "Available RAM"),
+                        &format!(
+                            "{} / {}",
+                            format_bytes(monitor.ram_available.saturating_mul(1024)),
+                            format_bytes(monitor.ram_total.saturating_mul(1024))
+                        ),
+                    );
+                    monitor_row(
+                        ui,
+                        language.text("Bộ nhớ /data còn trống", "Free /data storage"),
+                        &format!(
+                            "{} / {}",
+                            format_bytes(monitor.storage_available.saturating_mul(1024)),
+                            format_bytes(monitor.storage_total.saturating_mul(1024))
+                        ),
+                    );
+                    monitor_row(ui, language.text("Pin", "Battery"), &monitor.battery_level);
+                    monitor_row(
+                        ui,
+                        language.text("Nhiệt độ pin", "Battery temperature"),
+                        &monitor.battery_temperature,
+                    );
+                    monitor_row(
+                        ui,
+                        language.text("Trạng thái pin", "Battery status"),
+                        battery_status_label(&monitor.battery_status, language),
+                    );
+                });
+        });
+    }
+
     fn show_debloat(&mut self, ui: &mut egui::Ui) {
         let language = self.language;
         ui.horizontal(|ui| {
@@ -1409,6 +2270,20 @@ impl DroidDeskApp {
                     }
                 }
             });
+        if let Some(package) = self
+            .selected_package
+            .as_ref()
+            .filter(|selected| !self.packages.contains(selected))
+        {
+            ui.label(format!(
+                "{}: {package}. {}",
+                language.text("Đã gỡ khỏi user 0", "Removed for user 0"),
+                language.text(
+                    "Chỉ có thể khôi phục nếu package còn trong firmware hệ thống; ứng dụng cài từ APK cần cài lại.",
+                    "Restore is available only if the package remains in the system image; APK-installed apps must be reinstalled.",
+                )
+            ));
+        }
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(
@@ -1418,6 +2293,15 @@ impl DroidDeskApp {
                 .clicked()
             {
                 self.disable_package();
+            }
+            if ui
+                .add_enabled(
+                    !self.busy && self.selected_package.is_some(),
+                    egui::Button::new(language.text("Gỡ user 0", "Uninstall for user 0")),
+                )
+                .clicked()
+            {
+                self.uninstall_package();
             }
             if ui
                 .add_enabled(
@@ -1432,8 +2316,8 @@ impl DroidDeskApp {
         ui.add_space(8.0);
         ui.label(
             language.text(
-                "Mặc định chỉ liệt kê ứng dụng người dùng. Vô hiệu hóa ứng dụng hệ thống có thể làm hỏng tính năng; chỉ thực hiện khi bạn biết rõ package đó.",
-                "Only user apps are listed by default. Disabling system apps can break features; do so only if you know what the package does.",
+                "Mặc định chỉ liệt kê ứng dụng người dùng. Gỡ cho user 0 có thể xóa dữ liệu ứng dụng; ứng dụng tải về có thể cần cài APK lại. Vô hiệu hóa hoặc gỡ ứng dụng hệ thống có thể làm hỏng tính năng.",
+                "Only user apps are listed by default. Uninstalling for user 0 may delete app data; downloaded apps may need to be reinstalled from an APK. Disabling or uninstalling system apps can break features.",
             ),
         );
     }
@@ -1449,6 +2333,24 @@ impl DroidDeskApp {
             .clicked()
         {
             self.install_apk();
+        }
+        ui.separator();
+        ui.heading(language.text("ADB Sideload trong Recovery", "ADB sideload in Recovery"));
+        ui.label(language.text(
+            "Vào Recovery, chọn Apply update, rồi Apply from ADB. Sau đó chọn thiết bị recovery/sideload ở tab Thiết bị.",
+            "Enter Recovery, choose Apply update, then Apply from ADB. Then select the recovery/sideload device in the Devices tab.",
+        ));
+        if ui
+            .add_enabled(
+                !self.busy,
+                egui::Button::new(language.text(
+                    "Chọn ZIP và sideload",
+                    "Choose ZIP and sideload",
+                )),
+            )
+            .clicked()
+        {
+            self.request_adb_sideload();
         }
         ui.separator();
         ui.heading(language.text("Truyền tệp qua ADB", "Transfer files via ADB"));
@@ -1507,6 +2409,162 @@ impl DroidDeskApp {
     fn show_diagnostics(&mut self, ui: &mut egui::Ui) {
         let language = self.language;
         ui.heading(language.text("Chẩn đoán cơ bản", "Basic diagnostics"));
+        ui.separator();
+        ui.heading(language.text("Chiếu và điều khiển màn hình", "Screen mirror and control"));
+        ui.label(language.text(
+            "Scrcpy đầy đủ dùng H.264, độ trễ thấp và điều khiển chuột/bàn phím đầy đủ.",
+            "Full scrcpy uses H.264, low latency, and full mouse/keyboard control.",
+        ));
+        if !self.scrcpy_available {
+            if ui
+                .add_enabled(
+                    !self.busy,
+                    egui::Button::new(language.text(
+                        "Chuẩn bị scrcpy nhúng",
+                        "Prepare embedded scrcpy",
+                    )),
+                )
+                .clicked()
+            {
+                self.install_scrcpy();
+            }
+        } else {
+            egui::Grid::new("scrcpy_full_options")
+                .num_columns(2)
+                .show(ui, |ui| {
+                    ui.label(language.text("Kích thước tối đa", "Maximum size"));
+                    ui.text_edit_singleline(&mut self.scrcpy_max_size);
+                    ui.end_row();
+                    ui.label(language.text("Bitrate (Mbps)", "Bitrate (Mbps)"));
+                    ui.text_edit_singleline(&mut self.scrcpy_bitrate);
+                    ui.end_row();
+                    ui.label(language.text("FPS tối đa", "Maximum FPS"));
+                    ui.text_edit_singleline(&mut self.scrcpy_max_fps);
+                    ui.end_row();
+                });
+            ui.horizontal(|ui| {
+                ui.checkbox(
+                    &mut self.scrcpy_fullscreen,
+                    language.text("Toàn màn hình", "Fullscreen"),
+                );
+                ui.checkbox(
+                    &mut self.scrcpy_always_on_top,
+                    language.text("Luôn nổi", "Always on top"),
+                );
+                ui.checkbox(
+                    &mut self.scrcpy_turn_screen_off,
+                    language.text("Tắt màn hình máy", "Turn device screen off"),
+                );
+            });
+            if ui
+                .add_enabled(
+                    !self.busy && self.selected_serial.is_some(),
+                    egui::Button::new(language.text(
+                        "Chiếu scrcpy đầy đủ",
+                        "Mirror with full scrcpy",
+                    )),
+                )
+                .clicked()
+            {
+                self.launch_scrcpy();
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(language.text("Điều khiển native:", "Native controls:"));
+            for (label_vi, label_en, keycode) in [
+                ("Quay lại", "Back", 4),
+                ("Trang chủ", "Home", 3),
+                ("Đa nhiệm", "Overview", 187),
+                ("Nguồn", "Power", 26),
+                ("Âm lượng +", "Volume +", 24),
+                ("Âm lượng -", "Volume -", 25),
+            ] {
+                if ui
+                    .add_enabled(
+                        !self.busy && self.selected_serial.is_some(),
+                        egui::Button::new(language.text(label_vi, label_en)),
+                    )
+                    .clicked()
+                {
+                    self.send_android_key(label_en, keycode);
+                }
+            }
+        });
+        ui.separator();
+        ui.label(language.text(
+            "Fallback nội bộ (ảnh PNG định kỳ):",
+            "Internal fallback (periodic PNG screenshots):",
+        ));
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    !self.busy && self.selected_serial.is_some(),
+                    egui::Button::new(if self.screen_mirror_active {
+                        language.text("Dừng chiếu", "Stop mirroring")
+                    } else {
+                        language.text("Bắt đầu chiếu", "Start mirroring")
+                    }),
+                )
+                .clicked()
+            {
+                self.screen_mirror_active = !self.screen_mirror_active;
+                if self.screen_mirror_active {
+                    self.refresh_screen_mirror_frame();
+                }
+            }
+            ui.text_edit_singleline(&mut self.screen_mirror_key_text);
+            if ui
+                .add_enabled(
+                    !self.busy
+                        && self.screen_mirror_active
+                        && !self.screen_mirror_key_text.trim().is_empty(),
+                    egui::Button::new(language.text("Gửi văn bản", "Send text")),
+                )
+                .clicked()
+            {
+                self.send_screen_text();
+            }
+        });
+        if let Some(frame) = self.screen_mirror_frame.as_ref() {
+            if let Ok(image) = image::load_from_memory(frame) {
+                let image = image.to_rgba8();
+                let (width, height) = image.dimensions();
+                self.screen_mirror_size = [width as usize, height as usize];
+                let texture = ui.ctx().load_texture(
+                    "native-screen-mirror",
+                    egui::ColorImage::from_rgba_unmultiplied(
+                        [width as usize, height as usize],
+                        image.as_raw(),
+                    ),
+                    egui::TextureOptions::LINEAR,
+                );
+                let available = ui.available_width().min(720.0);
+                let aspect = height as f32 / width as f32;
+                let response = ui.add(
+                    egui::Image::new(&texture)
+                        .fit_to_exact_size(egui::vec2(available, available * aspect))
+                        .sense(egui::Sense::click()),
+                );
+                if response.clicked() {
+                    if let Some(position) = response.interact_pointer_pos() {
+                        let x = ((position.x - response.rect.min.x) / response.rect.width()
+                            * width as f32) as u32;
+                        let y = ((position.y - response.rect.min.y) / response.rect.height()
+                            * height as f32) as u32;
+                        self.send_screen_tap(x, y);
+                    }
+                }
+            } else {
+                ui.colored_label(
+                    egui::Color32::RED,
+                    language.text(
+                        "Không thể giải mã khung hình PNG.",
+                        "Could not decode the PNG frame.",
+                    ),
+                );
+            }
+        }
+        ui.separator();
         if ui
             .add_enabled(
                 !self.busy,
@@ -1887,6 +2945,15 @@ impl DroidDeskApp {
             {
                 self.request_exit_download_mode();
             }
+            if ui
+                .add_enabled(
+                    !self.busy && self.selected_download_port.is_some(),
+                    egui::Button::new(language.text("Buộc EUB", "Force EUB")),
+                )
+                .clicked()
+            {
+                self.request_force_eub_mode();
+            }
         });
         if self.download_ports.is_empty() {
             ui.label(language.text(
@@ -1950,6 +3017,94 @@ impl DroidDeskApp {
                         });
                 });
         }
+
+        ui.separator();
+        ui.heading(language.text(
+            "Khôi phục Exynos EUB Mode (04E8:1234)",
+            "Exynos EUB Mode Recovery (04E8:1234)",
+        ));
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    !self.busy,
+                    egui::Button::new(language.text("Quét thiết bị EUB", "Scan EUB devices")),
+                )
+                .clicked()
+            {
+                self.refresh_eub_devices();
+            }
+
+            let selected_eub = self
+                .selected_eub_device
+                .and_then(|idx| self.eub_devices.get(idx))
+                .map(|dev| dev.label.clone())
+                .unwrap_or_else(|| {
+                    language
+                        .text("Chưa có thiết bị EUB", "No EUB device")
+                        .to_owned()
+                });
+
+            egui::ComboBox::from_id_salt("eub_device_select")
+                .selected_text(selected_eub)
+                .show_ui(ui, |ui| {
+                    for (idx, dev) in self.eub_devices.iter().enumerate() {
+                        let text = format!(
+                            "{} ({:04X}:{:04X} - Addr {})",
+                            dev.label, dev.vid, dev.pid, dev.device_address
+                        );
+                        ui.selectable_value(&mut self.selected_eub_device, Some(idx), text);
+                    }
+                });
+        });
+
+        ui.horizontal(|ui| {
+            ui.label(language.text("Tên stage:", "Stage name:"));
+            ui.add(egui::TextEdit::singleline(&mut self.eub_stage_name).desired_width(80.0));
+            ui.label(language.text("Địa chỉ tải (Hex):", "Load addr (Hex):"));
+            ui.add(egui::TextEdit::singleline(&mut self.eub_load_addr).desired_width(100.0));
+
+            if ui
+                .add_enabled(
+                    !self.busy,
+                    egui::Button::new(language.text("Thêm tệp Stage (.bin)", "Add Stage file")),
+                )
+                .clicked()
+            {
+                self.add_eub_stage();
+            }
+            if ui
+                .add_enabled(
+                    !self.busy && !self.eub_stages.is_empty(),
+                    egui::Button::new(language.text("Xóa danh sách", "Clear stages")),
+                )
+                .clicked()
+            {
+                self.eub_stages.clear();
+            }
+        });
+
+        for stage in &self.eub_stages {
+            ui.label(format!(
+                "• {} @ 0x{:08X} ({})",
+                stage.name,
+                stage.load_addr,
+                stage.file_path.display()
+            ));
+        }
+
+        if ui
+            .add_enabled(
+                !self.busy && self.selected_eub_device.is_some() && !self.eub_stages.is_empty(),
+                egui::Button::new(language.text("Nạp chuỗi khởi động EUB", "Run EUB recovery")),
+            )
+            .clicked()
+        {
+            self.run_eub_recovery();
+        }
+
+        if !self.eub_output.is_empty() {
+            ui.label(&self.eub_output);
+        }
     }
 
     fn show_advanced(&mut self, ui: &mut egui::Ui) {
@@ -1966,6 +3121,81 @@ impl DroidDeskApp {
         {
             self.check_fastboot();
         }
+            if ui
+                .add_enabled(
+                    !self.busy,
+                    egui::Button::new(language.text(
+                        "Đọc thông tin Fastboot",
+                        "Read Fastboot information",
+                    )),
+                )
+                .clicked()
+            {
+                self.read_fastboot_info();
+            }
+            ui.add_space(8.0);
+            ui.strong(language.text("Thao tác sửa đổi Fastboot", "Fastboot modification actions"));
+            ui.colored_label(
+                egui::Color32::RED,
+                language.text(
+                    "Flash/erase có thể xóa dữ liệu hoặc làm máy không khởi động được. Chỉ thao tác nếu bạn có firmware tương thích.",
+                    "Flash/erase can destroy data or brick the device. Only proceed with compatible firmware.",
+                ),
+            );
+            ui.horizontal_wrapped(|ui| {
+                for (target, label) in [
+                    ("system", language.text("Khởi động hệ thống", "Reboot system")),
+                    ("bootloader", language.text("Vào bootloader", "Reboot bootloader")),
+                    ("recovery", language.text("Vào recovery", "Reboot recovery")),
+                ] {
+                    if ui
+                        .add_enabled(!self.busy, egui::Button::new(label))
+                        .clicked()
+                    {
+                        self.request_fastboot_reboot(target);
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(language.text("Partition:", "Partition:"));
+                ui.text_edit_singleline(&mut self.fastboot_partition);
+                ui.label(language.text("Slot:", "Slot:"));
+                ui.text_edit_singleline(&mut self.fastboot_slot);
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new(language.text("Set active slot", "Set active slot")))
+                    .clicked()
+                {
+                    self.request_fastboot_set_slot();
+                }
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new(language.text("Erase partition", "Erase partition")))
+                    .clicked()
+                {
+                    self.request_fastboot_erase();
+                }
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new(language.text("Chọn ảnh flash", "Choose flash image")))
+                    .clicked()
+                {
+                    self.fastboot_flash_file = FileDialog::new()
+                        .add_filter("Boot/image files", &["img", "bin"])
+                        .pick_file();
+                }
+                if ui
+                    .add_enabled(
+                        !self.busy && self.fastboot_flash_file.is_some(),
+                        egui::Button::new(language.text("Flash partition", "Flash partition")),
+                    )
+                    .clicked()
+                {
+                    self.request_fastboot_flash();
+                }
+            });
+            if let Some(path) = &self.fastboot_flash_file {
+                ui.label(path.display().to_string());
+            }
         if !self.fastboot_output.is_empty() {
             ui.label(&self.fastboot_output);
         }
@@ -2020,6 +3250,15 @@ impl DroidDeskApp {
                     )
                     .replace("{package}", package),
             ),
+            PendingAction::UninstallPackage { package, .. } => (
+                language.text("Xác nhận gỡ cài đặt", "Confirm uninstall"),
+                language
+                    .text(
+                        "Gỡ {package} chỉ cho user 0?\n\nThao tác này có thể xóa dữ liệu ứng dụng. Ứng dụng hệ thống thường có thể khôi phục; ứng dụng cài từ APK có thể cần cài lại. Hãy chắc chắn bạn đã chọn đúng package.",
+                        "Uninstall {package} for user 0 only?\n\nThis may delete the app's data. System apps can often be restored; apps installed from an APK may need to be reinstalled. Make sure you selected the correct package.",
+                    )
+                    .replace("{package}", package),
+            ),
             PendingAction::SetAnimations { value, .. } => (
                 language.text("Xác nhận tinh chỉnh", "Confirm setting change"),
                 format!(
@@ -2043,11 +3282,73 @@ impl DroidDeskApp {
                     "Restart the Android framework (zygote). Running apps may close; some devices require elevated privileges and may reject the command.",
                 ).to_owned(),
             ),
+            PendingAction::FastbootReboot { target, .. } => (
+                language.text("Xác nhận reboot Fastboot", "Confirm Fastboot reboot"),
+                format!(
+                    "{} {}?",
+                    language.text("Gửi lệnh Fastboot reboot vào", "Send Fastboot reboot to"),
+                    target
+                ),
+            ),
+            PendingAction::FastbootSetSlot { slot, .. } => (
+                language.text("Xác nhận đổi slot", "Confirm slot change"),
+                format!(
+                    "{} slot {slot}?\n\n{}",
+                    language.text("Đặt active slot thành", "Set the active slot to"),
+                    language.text(
+                        "Máy có thể không khởi động được nếu slot không hợp lệ.",
+                        "The device may fail to boot if the slot is invalid.",
+                    ),
+                ),
+            ),
+            PendingAction::FastbootErase { partition, .. } => (
+                language.text("Xác nhận erase partition", "Confirm partition erase"),
+                format!(
+                    "Fastboot erase partition “{partition}”?\n\n{}",
+                    language.text(
+                        "Thao tác có thể xóa dữ liệu firmware và làm máy không khởi động được.",
+                        "This can erase firmware data and make the device unbootable.",
+                    ),
+                ),
+            ),
+            PendingAction::FastbootFlash { partition, path, .. } => (
+                language.text("Xác nhận flash partition", "Confirm partition flash"),
+                format!(
+                    "Fastboot flash “{partition}” bằng:\n{}\n\n{}",
+                    path.display(),
+                    language.text(
+                        "Thao tác ghi phân vùng có thể brick máy. Chỉ tiếp tục khi file phù hợp với chính xác model và bootloader.",
+                        "This writes a partition and may brick the device. Continue only with a file matching the exact model and bootloader.",
+                    ),
+                ),
+            ),
+            PendingAction::AdbSideload { path, .. } => (
+                language.text("Xác nhận ADB sideload", "Confirm ADB sideload"),
+                format!(
+                    "{}:\n{}\n\n{}",
+                    language.text(
+                        "Gửi gói cập nhật qua sideload",
+                        "Sideload update package",
+                    ),
+                    path.display(),
+                    language.text(
+                        "Gói không tương thích hoặc bị sửa đổi có thể xóa dữ liệu hoặc làm máy không khởi động được.",
+                        "An incompatible or modified package can erase data or make the device unbootable.",
+                    ),
+                ),
+            ),
             PendingAction::ExitDownloadMode { .. } => (
                 language.text("Thoát Download Mode?", "Exit Download Mode?"),
                 language.text(
                     "Điện thoại sẽ được yêu cầu khởi động lại bình thường. Thao tác này không flash hoặc ghi dữ liệu.",
                     "The phone will be asked to reboot normally. This does not flash or write data.",
+                ).to_owned(),
+            ),
+            PendingAction::ForceEubMode { .. } => (
+                language.text("Buộc vào Exynos EUB Mode?", "Force Exynos EUB Mode?"),
+                language.text(
+                    "Thiết bị Samsung Exynos sẽ thoát Download Mode và chuyển sang chế độ BootROM EUB (04E8:1234). Máy sẽ màn hình đen cho đến khi nạp stage hoặc rút cáp/khởi động lại cứng.",
+                    "The Samsung Exynos device will leave Download Mode and enter BootROM EUB mode (04E8:1234). The screen will stay black until stages are flashed or force-rebooted.",
                 ).to_owned(),
             ),
         };
@@ -2075,6 +3376,32 @@ impl DroidDeskApp {
 impl eframe::App for DroidDeskApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.collect_task_result();
+        if self.screen_mirror_active
+            && self.tab == Tab::Diagnostics
+            && !self.busy
+            && self
+                .screen_mirror_last_refresh
+                .is_some_and(|last| last.elapsed() >= Duration::from_secs(1))
+        {
+            self.refresh_screen_mirror_frame();
+        } else if self.screen_mirror_active
+            && self.tab == Tab::Diagnostics
+            && !self.busy
+            && self.screen_mirror_last_refresh.is_none()
+        {
+            self.refresh_screen_mirror_frame();
+        }
+        if self.tab == Tab::Monitor && !self.busy {
+            if let Some(serial) = self.selected_serial.as_deref() {
+                let same_device = self.monitor_requested_serial.as_deref() == Some(serial);
+                let recently_requested = self
+                    .monitor_last_requested
+                    .is_some_and(|last| last.elapsed() < Duration::from_secs(1));
+                if !same_device || !recently_requested {
+                    self.refresh_system_monitor();
+                }
+            }
+        }
         egui::CentralPanel::default().show(ctx, |ui| {
             let language = self.language;
             ui.horizontal(|ui| {
@@ -2090,9 +3417,10 @@ impl eframe::App for DroidDeskApp {
                         ui.selectable_value(&mut self.language, Language::English, "English");
                     });
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 for (tab, label) in [
                     (Tab::Devices, language.text("Thiết bị", "Devices")),
+                    (Tab::Monitor, language.text("Giám sát", "Monitor")),
                     (Tab::Debloat, "Debloat"),
                     (Tab::Files, language.text("APK & tệp", "APK & files")),
                     (Tab::Diagnostics, language.text("Chẩn đoán", "Diagnostics")),
@@ -2106,15 +3434,20 @@ impl eframe::App for DroidDeskApp {
                 }
             });
             ui.separator();
-            match self.tab {
-                Tab::Devices => self.show_devices(ui),
-                Tab::Debloat => self.show_debloat(ui),
-                Tab::Files => self.show_files(ui),
-                Tab::Diagnostics => self.show_diagnostics(ui),
-                Tab::Tweaks => self.show_tweaks(ui),
-                Tab::Mtp => self.show_mtp(ui),
-                Tab::Advanced => self.show_advanced(ui),
-            }
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    match self.tab {
+                        Tab::Devices => self.show_devices(ui),
+                        Tab::Monitor => self.show_system_monitor(ui),
+                        Tab::Debloat => self.show_debloat(ui),
+                        Tab::Files => self.show_files(ui),
+                        Tab::Diagnostics => self.show_diagnostics(ui),
+                        Tab::Tweaks => self.show_tweaks(ui),
+                        Tab::Mtp => self.show_mtp(ui),
+                        Tab::Advanced => self.show_advanced(ui),
+                    }
+                });
             ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                 ui.separator();
                 if self.status_is_error {
@@ -2136,7 +3469,18 @@ fn translated_task_label(language: Language, label: &str) -> String {
         return label.to_owned();
     }
 
-    for (vietnamese, english) in [("vô hiệu hóa ", "disable "), ("khôi phục ", "restore ")] {
+    if let Some(package) = label
+        .strip_prefix("gỡ cài đặt ")
+        .and_then(|value| value.strip_suffix(" cho user 0"))
+    {
+        return format!("uninstall {package} for user 0");
+    }
+
+    for (vietnamese, english) in [
+        ("vô hiệu hóa ", "disable "),
+        ("gỡ cài đặt ", "uninstall "),
+        ("khôi phục ", "restore "),
+    ] {
         if let Some(value) = label.strip_prefix(vietnamese) {
             return format!("{english}{value}");
         }
@@ -2144,6 +3488,11 @@ fn translated_task_label(language: Language, label: &str) -> String {
 
     match label {
         "quét thiết bị ADB" => "scan ADB devices".to_owned(),
+        "tải và cài scrcpy đầy đủ" => "download and install full scrcpy".to_owned(),
+        "tải và cài scrcpy" => "download and install scrcpy".to_owned(),
+        "đọc tài nguyên và thông tin thiết bị" => {
+            "read device resources and information".to_owned()
+        }
         "tải và cài Android Platform Tools từ Google" => {
             "download and install Android Platform Tools from Google".to_owned()
         }
@@ -2154,6 +3503,7 @@ fn translated_task_label(language: Language, label: &str) -> String {
         "lưu logcat" => "save logcat".to_owned(),
         "chụp màn hình" => "capture screenshot".to_owned(),
         "kiểm tra Fastboot" => "check Fastboot".to_owned(),
+        "đọc thông tin Fastboot" => "read Fastboot information".to_owned(),
         "kiểm tra root" => "check root access".to_owned(),
         "quét thiết bị MTP" => "scan for MTP devices".to_owned(),
         "kết nối MTP và đọc bộ nhớ" => "connect to MTP and read storage".to_owned(),
@@ -2229,6 +3579,124 @@ async fn list_mtp_entries(
     Ok(entries)
 }
 
+fn parse_system_monitor(output: &str) -> Result<SystemMonitor, String> {
+    let property = |name: &str| {
+        output
+            .lines()
+            .find_map(|line| {
+                let (key, value) = line.trim().split_once('=')?;
+                (key == name).then(|| value.trim().to_owned())
+            })
+            .unwrap_or_default()
+    };
+    let memory_kb = |name: &str| {
+        output.lines().find_map(|line| {
+            let (key, value) = line.trim().split_once(':')?;
+            (key == name)
+                .then(|| value.split_whitespace().next()?.parse::<u64>().ok())
+                .flatten()
+        })
+    };
+    let ram_total = memory_kb("MemTotal")
+        .ok_or_else(|| "Không đọc được tổng RAM từ /proc/meminfo.".to_owned())?;
+    let ram_available = memory_kb("MemAvailable")
+        .or_else(|| memory_kb("MemFree"))
+        .ok_or_else(|| "Không đọc được RAM còn khả dụng từ /proc/meminfo.".to_owned())?;
+    let storage = output.lines().find_map(|line| {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        if fields.last() != Some(&"/data") || fields.len() < 6 {
+            return None;
+        }
+        Some((
+            fields[1].parse::<u64>().ok()?,
+            fields[3].parse::<u64>().ok()?,
+        ))
+    });
+    let (storage_total, storage_available) = storage.unwrap_or_default();
+    let battery_value = |name: &str| {
+        output.lines().find_map(|line| {
+            let (key, value) = line.trim().split_once(':')?;
+            (key == name).then(|| value.trim().to_owned())
+        })
+    };
+    let battery_level = battery_value("level")
+        .map(|value| format!("{value}%"))
+        .unwrap_or_else(|| "—".to_owned());
+    let battery_temperature = battery_value("temperature")
+        .and_then(|value| value.parse::<i32>().ok())
+        .map(|value| format!("{:.1} °C", value as f32 / 10.0))
+        .unwrap_or_else(|| "—".to_owned());
+    let battery_status = battery_value("status").unwrap_or_default();
+
+    Ok(SystemMonitor {
+        serial: String::new(),
+        manufacturer: property("manufacturer"),
+        model: property("model"),
+        device: property("device"),
+        soc: property("soc"),
+        board: property("board"),
+        android: property("android"),
+        security_patch: property("security_patch"),
+        abi: property("abi"),
+        kernel: property("kernel"),
+        cpu_cores: property("cpu_cores"),
+        cpu_percent: cpu_usage_percent(&property("cpu_start"), &property("cpu_end")),
+        ram_total,
+        ram_available,
+        storage_total,
+        storage_available,
+        battery_level,
+        battery_temperature,
+        battery_status,
+    })
+}
+
+fn cpu_usage_percent(start: &str, end: &str) -> Option<f32> {
+    fn counters(line: &str) -> Option<(u64, u64)> {
+        let values: Vec<u64> = line
+            .split_whitespace()
+            .skip(1)
+            .map(str::parse)
+            .collect::<Result<_, _>>()
+            .ok()?;
+        if values.len() < 4 {
+            return None;
+        }
+        let total = values.iter().take(8).copied().sum();
+        let idle = values[3].saturating_add(values.get(4).copied().unwrap_or_default());
+        Some((total, idle))
+    }
+
+    let (start_total, start_idle) = counters(start)?;
+    let (end_total, end_idle) = counters(end)?;
+    let total_delta = end_total.saturating_sub(start_total);
+    if total_delta == 0 {
+        return None;
+    }
+    let idle_delta = end_idle.saturating_sub(start_idle);
+    Some(
+        (total_delta.saturating_sub(idle_delta) as f32 / total_delta as f32 * 100.0)
+            .clamp(0.0, 100.0),
+    )
+}
+
+fn battery_status_label(status: &str, language: Language) -> &'static str {
+    match status {
+        "2" => language.text("Đang sạc", "Charging"),
+        "3" => language.text("Đang xả", "Discharging"),
+        "4" => language.text("Không sạc", "Not charging"),
+        "5" => language.text("Đầy", "Full"),
+        "1" | "" => language.text("Không rõ", "Unknown"),
+        _ => language.text("Khác", "Other"),
+    }
+}
+
+fn monitor_row(ui: &mut egui::Ui, label: &str, value: &str) {
+    ui.label(label);
+    ui.label(if value.is_empty() { "—" } else { value });
+    ui.end_row();
+}
+
 fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut size = bytes as f64;
@@ -2293,6 +3761,65 @@ fn resolve_tool(name: &str) -> Result<PathBuf, String> {
     Err(format!(
         "Không tìm thấy {name}.exe. Mở tab Thiết bị và chọn “Tải và cài ADB + Fastboot”, hoặc cài Android Platform Tools thủ công."
     ))
+}
+
+fn scrcpy_install_dir() -> Result<PathBuf, String> {
+    let local_app_data = env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .ok_or_else(|| "Không xác định được thư mục LOCALAPPDATA của Windows.".to_owned())?;
+    Ok(local_app_data.join("MyAndroidKit").join("scrcpy"))
+}
+
+fn resolve_scrcpy() -> Result<PathBuf, String> {
+    let candidate = scrcpy_install_dir()?.join("scrcpy.exe");
+    if candidate.is_file() {
+        Ok(candidate)
+    } else {
+        Err("Chưa cài scrcpy đầy đủ.".to_owned())
+    }
+}
+
+fn install_scrcpy() -> Result<PathBuf, String> {
+    let install_dir = scrcpy_install_dir()?;
+    fs::create_dir_all(&install_dir)
+        .map_err(|error| format!("Không thể tạo thư mục scrcpy: {error}"))?;
+    let mut archive = ZipArchive::new(Cursor::new(SCRCPY_BUNDLE))
+        .map_err(|_| "Gói scrcpy nhúng trong ứng dụng không hợp lệ.".to_owned())?;
+    let mut found = false;
+    let mut total_uncompressed_size = 0u64;
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index(index)
+            .map_err(|error| format!("Không đọc được file trong gói scrcpy: {error}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let Some(file_name) = entry
+            .enclosed_name()
+            .and_then(|path| path.file_name().map(|name| name.to_owned()))
+        else {
+            continue;
+        };
+        total_uncompressed_size = total_uncompressed_size.saturating_add(entry.size());
+        if total_uncompressed_size > MAX_EMBEDDED_SCRCPY {
+            return Err("Nội dung scrcpy giải nén quá lớn.".to_owned());
+        }
+        let mut contents = Vec::new();
+        entry
+            .take(MAX_EMBEDDED_SCRCPY + 1)
+            .read_to_end(&mut contents)
+            .map_err(|error| format!("Không giải nén được scrcpy: {error}"))?;
+        let destination = install_dir.join(file_name);
+        fs::write(&destination, &contents)
+            .map_err(|error| format!("Không thể ghi {}: {error}", destination.display()))?;
+        if destination.file_name().is_some_and(|name| name == "scrcpy.exe") {
+            found = true;
+        }
+    }
+    if !found {
+        return Err("Gói scrcpy không chứa scrcpy.exe.".to_owned());
+    }
+    resolve_scrcpy()
 }
 
 fn install_platform_tools() -> Result<PathBuf, String> {
@@ -2437,6 +3964,66 @@ fn success_message(output: Output, fallback: &str) -> String {
     }
 }
 
+fn adb_sideload_args(path: &std::path::Path) -> Vec<String> {
+    vec!["sideload".into(), path.to_string_lossy().into_owned()]
+}
+
+fn fastboot_serial() -> Result<String, String> {
+    let output = run_tool("fastboot", &["devices".into(), "-l".into()], None, true)?;
+    output_text(&output)
+        .lines()
+        .find_map(|line| line.split_whitespace().next())
+        .map(str::trim)
+        .filter(|serial| !serial.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "Không tìm thấy thiết bị Fastboot.".to_owned())
+}
+
+fn fastboot_reboot_args(serial: &str) -> Vec<String> {
+    vec!["-s".into(), serial.into(), "reboot".into()]
+}
+
+fn fastboot_reboot_target_args(serial: &str, target: &str) -> Vec<String> {
+    vec!["-s".into(), serial.into(), "reboot".into(), target.into()]
+}
+
+fn fastboot_set_active_slot_args(serial: &str, slot: &str) -> Vec<String> {
+    vec![
+        "-s".into(),
+        serial.into(),
+        "set_active".into(),
+        slot.into(),
+    ]
+}
+
+fn fastboot_erase_args(serial: &str, partition: &str) -> Vec<String> {
+    vec![
+        "-s".into(),
+        serial.into(),
+        "erase".into(),
+        partition.into(),
+    ]
+}
+
+fn fastboot_flash_args(serial: &str, partition: &str, path: &std::path::Path) -> Vec<String> {
+    vec![
+        "-s".into(),
+        serial.into(),
+        "flash".into(),
+        partition.into(),
+        path.to_string_lossy().into_owned(),
+    ]
+}
+
+fn android_keyevent_args(keycode: i32) -> Vec<String> {
+    vec![
+        "shell".into(),
+        "input".into(),
+        "keyevent".into(),
+        keycode.to_string(),
+    ]
+}
+
 fn parse_devices(output: &str) -> Vec<(String, String)> {
     output
         .lines()
@@ -2460,6 +4047,17 @@ fn parse_packages(output: &str) -> Vec<String> {
         .collect();
     packages.sort();
     packages
+}
+
+fn uninstall_user_zero_args(package: &str) -> Vec<String> {
+    vec![
+        "shell".into(),
+        "pm".into(),
+        "uninstall".into(),
+        "--user".into(),
+        "0".into(),
+        package.into(),
+    ]
 }
 
 fn main() -> eframe::Result {
@@ -2525,8 +4123,11 @@ fn configure_ui_fonts(
 #[cfg(test)]
 mod tests {
     use super::{
-        download_platform_tools_archive, extract_platform_tools, format_bytes, parse_devices,
-        parse_packages, translated_task_label, Language, RebootMode, PLATFORM_TOOLS_FILES,
+        android_keyevent_args, cpu_usage_percent, download_platform_tools_archive,
+        extract_platform_tools, format_bytes, parse_devices, parse_packages,
+        parse_system_monitor, adb_sideload_args, fastboot_erase_args, fastboot_flash_args,
+        fastboot_set_active_slot_args, translated_task_label, uninstall_user_zero_args,
+        Language, RebootMode, PLATFORM_TOOLS_FILES,
     };
     use std::fs;
     use std::io::{Cursor, Write};
@@ -2573,15 +4174,95 @@ mod tests {
     }
 
     #[test]
+    fn builds_native_android_keyevent_arguments() {
+        assert_eq!(
+            android_keyevent_args(4),
+            vec!["shell", "input", "keyevent", "4"]
+        );
+        assert_eq!(
+            android_keyevent_args(187),
+            vec!["shell", "input", "keyevent", "187"]
+        );
+    }
+
+    #[test]
+    fn builds_adb_sideload_arguments() {
+        assert_eq!(
+            adb_sideload_args(std::path::Path::new("update.zip")),
+            vec!["sideload", "update.zip"]
+        );
+    }
+
+    #[test]
+    fn builds_read_modify_fastboot_arguments() {
+        assert_eq!(
+            fastboot_set_active_slot_args("SERIAL", "b"),
+            vec!["-s", "SERIAL", "set_active", "b"]
+        );
+        assert_eq!(
+            fastboot_erase_args("SERIAL", "userdata"),
+            vec!["-s", "SERIAL", "erase", "userdata"]
+        );
+        assert_eq!(
+            fastboot_flash_args("SERIAL", "boot", std::path::Path::new("boot.img")),
+            vec!["-s", "SERIAL", "flash", "boot", "boot.img"]
+        );
+    }
+
+    #[test]
     fn parses_and_sorts_package_names() {
         let result = parse_packages("package:z.example\npackage:a.example\nignored\n");
         assert_eq!(result, vec!["a.example".to_owned(), "z.example".to_owned()]);
     }
 
     #[test]
+    fn uninstalls_package_only_for_user_zero() {
+        assert_eq!(
+            uninstall_user_zero_args("com.example.app"),
+            vec!["shell", "pm", "uninstall", "--user", "0", "com.example.app"]
+        );
+    }
+
+    #[test]
     fn formats_bytes_without_losing_small_values() {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(1024), "1.0 KB");
+    }
+
+    #[test]
+    fn parses_system_monitor_resources_and_cpu_usage() {
+        let output = concat!(
+            "manufacturer=Samsung\n",
+            "model=SM-Test\n",
+            "soc=Example SoC\n",
+            "cpu_cores=8\n",
+            "cpu_start=cpu 100 0 50 850 0 0 0 0\n",
+            "cpu_end=cpu 150 0 100 950 0 0 0 0\n",
+            "MemTotal:        2048000 kB\n",
+            "MemAvailable:    1024000 kB\n",
+            "Filesystem     1K-blocks    Used Available Use% Mounted on\n",
+            "/dev/block/data     1000     500       400  56% /data\n",
+            "  level: 85\n",
+            "  temperature: 325\n",
+            "  status: 2\n",
+        );
+
+        let monitor = parse_system_monitor(output).unwrap();
+
+        assert_eq!(monitor.manufacturer, "Samsung");
+        assert_eq!(monitor.model, "SM-Test");
+        assert_eq!(monitor.ram_total, 2_048_000);
+        assert_eq!(monitor.ram_available, 1_024_000);
+        assert_eq!(monitor.storage_total, 1_000);
+        assert_eq!(monitor.storage_available, 400);
+        assert_eq!(monitor.battery_level, "85%");
+        assert_eq!(monitor.battery_temperature, "32.5 °C");
+        assert_eq!(monitor.battery_status, "2");
+        assert_eq!(monitor.cpu_percent, Some(50.0));
+        assert_eq!(
+            cpu_usage_percent("cpu 10 0 10 80", "cpu 20 0 20 160"),
+            Some(20.0)
+        );
     }
 
     #[test]
@@ -2631,6 +4312,10 @@ mod tests {
         assert_eq!(
             translated_task_label(Language::English, "khôi phục com.example"),
             "restore com.example"
+        );
+        assert_eq!(
+            translated_task_label(Language::English, "gỡ cài đặt com.example cho user 0"),
+            "uninstall com.example for user 0"
         );
     }
 

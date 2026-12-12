@@ -472,3 +472,11 @@ mod tests {
         assert!(parse_pit(&bytes).unwrap_err().contains("bị thiếu"));
     }
 }
+
+pub fn force_eub_mode(port_name: &str) -> Result<(), String> {
+    let mut client = open_samsung_port(port_name)?;
+    client.begin_session()?;
+    client.exchange(0x67, 0, &[], 0x67)?;
+    client.send_command(0x67, 3, &[])?;
+    Ok(())
+}

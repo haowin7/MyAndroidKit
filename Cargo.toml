@@ -7,9 +7,14 @@ edition = "2021"
 bytes = "1"
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
 futures-util = "0.3"
+image = { version = "0.25", default-features = false, features = ["png"] }
 mtp-rs = "0.38.1"
+nusb = "0.1"
 rfd = { version = "0.15", default-features = false }
 serialport = { version = "4", default-features = false }
 tokio = { version = "1", features = ["rt", "time"] }
 ureq = "2.12"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[build-dependencies]
+ureq = "2.12"

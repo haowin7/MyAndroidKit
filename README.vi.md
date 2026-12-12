@@ -35,10 +35,14 @@ Kết nối điện thoại, bật **Tùy chọn nhà phát triển > Gỡ lỗi
 ## Các chức năng
 
 - Tìm thiết bị ADB và các thao tác quản lý Android; trình đọc MTP và Download Mode không sử dụng ADB
+- Giám sát CPU, RAM, bộ nhớ /data, pin và thông tin thiết bị (SoC, Android, bản vá bảo mật, kernel) qua ADB; tự làm mới mỗi 5 giây khi mở tab
+- Gói full scrcpy v5.1 được nhúng trực tiếp vào MyAndroidKit.exe; khởi động tự giải nén và chạy H.264/chuột/bàn phím; không cần tải scrcpy riêng
+- Điều khiển native trong app cho phím Quay lại, Trang chủ, Đa nhiệm, Nguồn và Âm lượng; ADB scrcpy đầy đủ vẫn giữ cho video và thao tác chuột/bàn phím phức tạp
 - Tải và cài Android Platform Tools chính thức của Google chỉ bằng một thao tác
 - Khởi động lại Android, vào Download Mode, bootloader, FastbootD, Recovery hoặc EDL; khởi động mềm lại Android framework
 - Liệt kê ứng dụng (mặc định là ứng dụng người dùng); vô hiệu hóa và khôi phục gói ứng dụng cho Android user 0
 - Cài APK, gửi và tải file
+- Chạy ADB sideload gói ZIP từ Recovery bằng Apply from ADB, có xác nhận trước khi gửi
 - Lưu 500 dòng logcat mới nhất và chụp ảnh màn hình thiết bị
 - Đặt tỷ lệ hoạt ảnh Android thành 0.5x hoặc khôi phục về 1x
 - Đọc thông tin thiết bị MTP (nhà sản xuất, model, phiên bản MTP, serial, USB IDs), dung lượng lưu trữ, duyệt thư mục và tải lên/tải xuống file
@@ -55,6 +59,8 @@ Kết nối điện thoại, bật **Tùy chọn nhà phát triển > Gỡ lỗi
 - Chế độ khởi động lại tùy thuộc thiết bị và nhà sản xuất. Download, bootloader, FastbootD, Recovery và EDL cần xác nhận; EDL có thể không được hỗ trợ và có thể cần công cụ dịch vụ của nhà sản xuất để thoát.
 - Khởi động mềm sẽ khởi chạy lại zygote/framework Android và có thể đóng ứng dụng đang chạy; thiết bị có thể từ chối nếu không đủ quyền.
 - Fastboot hiện chỉ phát hiện thiết bị đang ở bootloader; không có chức năng flash hay mở khóa.
+- Tab Nâng cao có thể đọc thông tin Fastboot như serial, product/model, bootloader, secure/unlocked, slot hiện tại và biến `getvar all`; chỉ đọc, không flash hoặc mở khóa.
+- Tab Nâng cao hỗ trợ reboot Fastboot, đổi active slot A/B, erase partition và flash file `.img/.bin` đã chọn; mọi thao tác ghi đều yêu cầu xác nhận vì có thể xóa dữ liệu hoặc làm thiết bị không khởi động được.
 - Duyệt và truyền file MTP sử dụng hỗ trợ thiết bị của Windows. Mở khóa điện thoại và chọn **Truyền file / Android Auto** trong thông báo USB; thiết bị Samsung có thể yêu cầu xác nhận quyền truy cập dữ liệu riêng. Có thể dùng Explorer thay thế.
 - MTP chỉ đọc các trường mà thiết bị cung cấp qua MTP cùng metadata lưu trữ/file; phiên bản MTP không nhất thiết là phiên bản hệ điều hành Android.
 - Trình đọc Download Mode cần driver USB Samsung để hiển thị cổng COM Odin/VCOM. Công cụ thực hiện bắt tay `ODIN`/`LOKE`, đọc bảng PIT rồi đóng phiên mà không yêu cầu khởi động lại. Thao tác **Thoát Download Mode** riêng cần xác nhận, kết thúc phiên và yêu cầu khởi động lại bình thường mà không flash hoặc ghi phân vùng. Nếu không thấy cổng COM Samsung, ứng dụng không tự thay đổi driver; hãy cài driver USB Samsung chính thức rồi quét lại.
